@@ -23,7 +23,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.common.exceptions import ElementClickInterceptedException
+from selenium.common.exceptions import ElementClickInterceptedException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -42,6 +42,7 @@ PASTA_DOWNLOAD = os.path.join(os.path.expanduser("~"), "Downloads", "CAIS_Relato
 os.makedirs(PASTA_DOWNLOAD, exist_ok=True)
 
 ESPERA_DOWNLOAD_S = 120   # por mês
+RECARGAS = 2              # 'Carregando' travado por cima do botão: recarrega a página até N vezes
 
 
 def periodo_padrao():
@@ -154,19 +155,51 @@ def esperar_carregando(driver, timeout=90):
         e.is_displayed() for e in d.find_elements(By.CSS_SELECTOR, ".carregando")))
 
 
-def clicar(driver, by, seletor, tentativas=5):
-    """Clica esperando o 'carregando' e fechando popup; repete se algo ainda cobrir o elemento."""
-    ultimo = None
-    for _ in range(tentativas):
-        esperar_carregando(driver)
-        fechar_popups(driver, espera_s=0.5)
+class CarregandoTravado(RuntimeError):
+    """A tela de 'Carregando' (logo da Vibra) ficou por cima do botão e não saiu."""
+
+
+def quem_cobre(driver, el):
+    """None se o centro do elemento está livre; senão um resumo do elemento que está por cima dele.
+
+    01/12/2026: o 'Carregando' do SGA (logo da Vibra) às vezes NÃO é o div.carregando que a espera
+    olhava — ficava por cima do Filtrar e o clique era interceptado. Agora o robô pergunta à página o que
+    está exatamente no ponto do botão, seja qual for o nome do elemento."""
+    return driver.execute_script("""
+        var el = arguments[0];
+        el.scrollIntoView({block: 'center'});
+        var r = el.getBoundingClientRect();
+        var x = r.left + r.width / 2, y = r.top + r.height / 2;
+        var topo = document.elementFromPoint(x, y);
+        if (!topo || topo === el || el.contains(topo)) return null;
+        var s = topo.tagName.toLowerCase() + (topo.id ? '#' + topo.id : '')
+              + (topo.className && typeof topo.className === 'string' ? '.' + topo.className.trim().split(/\\s+/).join('.') : '');
+        var txt = (topo.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 40);
+        return s + (txt ? ' "' + txt + '"' : '');
+    """, el)
+
+
+def clicar(driver, by, seletor, espera_livre_s=180):
+    """Clica só quando NADA cobre o elemento (espera o 'Carregando' e fecha popup). Não liberou no tempo
+    = CarregandoTravado (quem chama recarrega a página)."""
+    limite = time.time() + espera_livre_s
+    cobre = None
+    while time.time() < limite:
         try:
-            WebDriverWait(driver, 30).until(EC.element_to_be_clickable((by, seletor))).click()
-            return
-        except ElementClickInterceptedException as e:
-            ultimo = e
-            time.sleep(2)
-    raise ultimo
+            esperar_carregando(driver, timeout=max(5, int(limite - time.time())))
+        except TimeoutException:
+            pass
+        fechar_popups(driver, espera_s=0.5)
+        el = WebDriverWait(driver, 30).until(EC.element_to_be_clickable((by, seletor)))
+        cobre = quem_cobre(driver, el)
+        if not cobre:
+            try:
+                el.click()
+                return
+            except ElementClickInterceptedException as e:
+                cobre = str(e).split('Other element would receive the click:')[-1][:160].strip()
+        time.sleep(2)
+    raise CarregandoTravado(f"'{seletor}' coberto por {cobre} há {espera_livre_s}s")
 
 
 def fatias_mensais(d_ini, d_fim):
@@ -233,27 +266,32 @@ def main():
         # ------------------------------------------------------------
         # PASSO 2 - RELATÓRIOS > EXTRATO DE MOVIMENTAÇÃO
         # ------------------------------------------------------------
-        print(">>> [2/4] Abrindo Extrato de Movimentação...")
-        esperar_carregando(driver)
-        link = driver.find_elements(By.CSS_SELECTOR, '#collapseAcesso a[alvo="abastecimento"]')
-        if not (link and link[0].is_displayed()):
-            clicar(driver, By.CSS_SELECTOR, 'a[data-target="#collapseAcesso"]')
-            time.sleep(0.5)
-        clicar(driver, By.CSS_SELECTOR, '#collapseAcesso a[alvo="abastecimento"]')
-        wait.until(EC.presence_of_element_located((By.ID, "dataIni")))
-        esperar_carregando(driver)
-        wait.until(EC.element_to_be_clickable((By.ID, "filtrar")))
-        time.sleep(1)
-        fechar_popups(driver, espera_s=3)   # a tela do relatório pode ter o próprio tutorial
+        def abrir_extrato():
+            print(">>> [2/4] Abrindo Extrato de Movimentação...")
+            try:
+                esperar_carregando(driver)
+            except TimeoutException:
+                pass
+            link = driver.find_elements(By.CSS_SELECTOR, '#collapseAcesso a[alvo="abastecimento"]')
+            if not (link and link[0].is_displayed()):
+                clicar(driver, By.CSS_SELECTOR, 'a[data-target="#collapseAcesso"]')
+                time.sleep(0.5)
+            clicar(driver, By.CSS_SELECTOR, '#collapseAcesso a[alvo="abastecimento"]')
+            wait.until(EC.presence_of_element_located((By.ID, "dataIni")))
+            try:
+                esperar_carregando(driver)
+            except TimeoutException:
+                pass
+            wait.until(EC.element_to_be_clickable((By.ID, "filtrar")))
+            time.sleep(1)
+            fechar_popups(driver, espera_s=3)   # a tela do relatório pode ter o próprio tutorial
 
-        # ------------------------------------------------------------
-        # PASSO 3/4 - UM MÊS POR VEZ: DATAS + FILTRAR + EXCEL
-        # O SGA recusa intervalo maior que 90 dias ("O intervalo de pesquisa não pode ser
-        # superior a 90 dias"), então o período é quebrado em meses.
-        # ------------------------------------------------------------
-        for n, (p_ini, p_fim) in enumerate(fatias_mensais(d_ini, d_fim), 1):
+        def baixar_fatia(n, p_ini, p_fim):
             print(f">>> [3/4] ({n}) Filtrando {p_ini:%d/%m/%Y} a {p_fim:%d/%m/%Y}...")
-            esperar_carregando(driver)
+            try:
+                esperar_carregando(driver)
+            except TimeoutException:
+                pass
             # Data Início primeiro, depois Data Fim (a validação do fim olha o início)
             set_valor(driver, "dataIni", p_ini.isoformat())   # input type=date recebe AAAA-MM-DD
             time.sleep(0.5)
@@ -268,13 +306,40 @@ def main():
                 raise RuntimeError(f"A tela recusou o período: {aviso}")
             clicar(driver, By.ID, "filtrar")
             time.sleep(2)
-            esperar_carregando(driver, timeout=180)   # a grade do mês pode demorar
+            try:
+                esperar_carregando(driver, timeout=180)   # a grade do mês pode demorar
+            except TimeoutException:
+                pass                                      # o clicar do Excel espera o botão ficar livre
             time.sleep(1)
 
             print(f">>> [4/4] ({n}) Exportando Excel...")
             antes = arquivos_prontos(PASTA_DOWNLOAD)
             clicar(driver, By.ID, "exportar-excel")
-            arquivo = esperar_download(PASTA_DOWNLOAD, antes, ESPERA_DOWNLOAD_S)
+            return esperar_download(PASTA_DOWNLOAD, antes, ESPERA_DOWNLOAD_S)
+
+        abrir_extrato()
+
+        # ------------------------------------------------------------
+        # PASSO 3/4 - UM MÊS POR VEZ: DATAS + FILTRAR + EXCEL
+        # O SGA recusa intervalo maior que 90 dias ("O intervalo de pesquisa não pode ser
+        # superior a 90 dias"), então o período é quebrado em meses.
+        # 01/12/2026: o 'Carregando' do SGA às vezes trava por cima do Filtrar. Aí o robô recarrega a
+        # página, abre o Extrato de novo e refaz a fatia (até RECARGAS vezes), como se faria à mão.
+        # ------------------------------------------------------------
+        for n, (p_ini, p_fim) in enumerate(fatias_mensais(d_ini, d_fim), 1):
+            for tentativa in range(RECARGAS + 1):
+                try:
+                    arquivo = baixar_fatia(n, p_ini, p_fim)
+                    break
+                except CarregandoTravado as e:
+                    if tentativa == RECARGAS:
+                        raise
+                    print(f">>> 'Carregando' travado ({e}) — recarregando a página "
+                          f"({tentativa + 1}/{RECARGAS})...")
+                    driver.refresh()
+                    time.sleep(3)
+                    fechar_popups(driver, espera_s=4)
+                    abrir_extrato()
 
             # renomeia com o período, para a pasta servir de histórico
             ext = os.path.splitext(arquivo)[1] or ".xlsx"
