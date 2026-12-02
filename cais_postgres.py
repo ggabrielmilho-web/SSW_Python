@@ -4,7 +4,10 @@ Carga do Extrato de Movimentação do CAIS (SGA / siga.br.com.br) no Postgres.
 Tabela  abastecimentos_cais     — o extrato como veio, linha a linha (abastecimento, fechamento do
                                   tanque, recebimento com NF, estorno, ajuste inicial)
 View    vw_cais_abastecimentos  — só os abastecimentos (SAIDA) que valem: tira os estornados
-View    vw_cais_entradas        — recebimentos no tanque com a NF (o preço pela nota da aba CAIS, 01/12/2026)
+View    vw_cais_entradas        — recebimentos no tanque com a NF (consulta)
+Tabela  cais_precos             — preço do diesel pela nota, por entrada no tanque (valor da NF no 477 ÷ litros
+                                  da entrada). Refeita a cada carga; `python cais_postgres.py --precos` refaz só ela.
+                                  É o que o BI/Tabela Auditoria (aba CAIS) lê — 01/12/2026.
 
 O CAIS traz placa, hodômetro, motorista, CPF e litros, mas NÃO traz valor em R$. O valor do diesel
 da bomba interna continua no lote manual da abastecimentos_valecard (CALAN/CAVAP, sem cartão);
@@ -87,12 +90,30 @@ SELECT a.id, a.ponto, a.data_ocorrencia, a.data_ocorrencia::date AS data,
                     WHERE e.origem = 'ESTORNO_ABASTECIMENTO'
                       AND e.num_abastecimento = a.num_abastecimento);
 
--- 01/12/2026: recebimentos no tanque com a NF (preço do diesel pela nota na Tabela Auditoria, aba CAIS)
+-- 01/12/2026: recebimentos no tanque com a NF (consulta; o BI usa a cais_precos, já calculada)
 CREATE OR REPLACE VIEW vw_cais_entradas AS
 SELECT a.id, a.ponto, a.data_ocorrencia, a.data_ocorrencia::date AS data,
        a.nota_fiscal, a.litros, a.produto, a.fornecedor, a.data_importacao
   FROM abastecimentos_cais a
  WHERE a.origem = 'RECEBIMENTO' AND a.nota_fiscal IS NOT NULL;
+
+-- 01/12/2026: preço do CAIS pela nota, calculado aqui (atualizar_precos) e lido pela Tabela Auditoria (aba CAIS).
+-- Uma linha por entrada no tanque: valor da nota no 477 (evento 5407) ÷ litros da entrada no CAIS.
+CREATE TABLE IF NOT EXISTS cais_precos (
+    ponto          TEXT NOT NULL,           -- CALAN / CAVAP
+    nota_fiscal    TEXT NOT NULL,           -- sem zeros à esquerda
+    data_entrada   TIMESTAMP NOT NULL,      -- o preço vale a partir daqui, até a entrada seguinte do ponto
+    produto        TEXT,
+    litros         NUMERIC,                 -- litros da entrada (= quantidade da nota)
+    valor_nota     NUMERIC,                 -- vlr_nota do 477
+    preco_litro    NUMERIC,                 -- valor_nota ÷ litros
+    fornecedor     TEXT,
+    municipio      TEXT,
+    emissao        DATE,
+    situacao       TEXT NOT NULL,           -- ok / nota pendente (entrou no CAIS, ainda não está no 477)
+    atualizado_em  TIMESTAMP NOT NULL DEFAULT now(),
+    PRIMARY KEY (ponto, nota_fiscal)
+);
 """
 
 
@@ -203,6 +224,46 @@ def conectar():
     return psycopg2.connect(**params)
 
 
+def atualizar_precos(cur):
+    """Refaz a cais_precos: cada entrada no tanque com NF × valor da mesma nota no 477 (evento 5407).
+
+    preço por litro = vlr_nota ÷ litros da entrada no CAIS (os litros do CAIS e a quantidade da nota foram
+    iguais em todas as 93 notas conferidas em 01/12/2026). NF que entrou no CAIS e ainda não foi lançada no
+    477 fica 'nota pendente' e é recalculada na próxima rodada. Roda na mesma transação da carga."""
+    cur.execute("SELECT ponto, data_ocorrencia, ltrim(nota_fiscal, '0'), litros, produto "
+                "FROM abastecimentos_cais WHERE origem = 'RECEBIMENTO' AND coalesce(nota_fiscal, '') <> '' "
+                "ORDER BY data_ocorrencia")
+    entradas = cur.fetchall()
+    nfs = sorted({e[2] for e in entradas if e[2]})
+    notas = {}
+    if nfs:
+        cur.execute("SELECT ltrim(nfiscal, '0'), vlr_nota, nome_fornecedor, municipio_fornecedor, emissao "
+                    "FROM consulta_despesas_477 WHERE evento = '5407' AND vlr_nota > 0 "
+                    "AND ltrim(nfiscal, '0') = ANY(%s)", (nfs,))
+        for nf, valor, forn, mun, emissao in cur.fetchall():
+            distrib = any(k in str(forn or "").upper() for k in ("PETROBRAS", "VIBRA"))
+            atual = notas.get(nf)
+            if atual is None or (distrib and not atual[3]):     # mesma NF de outro fornecedor: vale a distribuidora
+                notas[nf] = (valor, forn, mun, distrib, emissao)
+    linhas, vistos = [], set()
+    for ponto, dt, nf, litros, produto in entradas:
+        if not nf or (ponto, nf) in vistos:
+            continue
+        vistos.add((ponto, nf))
+        n = notas.get(nf)
+        if n and litros and litros > 0:
+            linhas.append((ponto, nf, dt, produto, litros, n[0], round(n[0] / litros, 6), n[1], n[2], n[4], "ok"))
+        else:
+            linhas.append((ponto, nf, dt, produto, litros, None, None, None, None, None, "nota pendente"))
+    cur.execute("DELETE FROM cais_precos")
+    if linhas:
+        execute_values(cur, "INSERT INTO cais_precos (ponto, nota_fiscal, data_entrada, produto, litros, valor_nota, "
+                            "preco_litro, fornecedor, municipio, emissao, situacao) VALUES %s", linhas)
+    ok = sum(1 for x in linhas if x[-1] == "ok")
+    print(f">>> Preço pela nota: {ok} entrada(s) com preço, {len(linhas) - ok} com nota pendente no 477.")
+    return ok, len(linhas) - ok
+
+
 def carregar_arquivo(path: str, d_ini: date, d_fim: date, forcar_vazio: bool = False):
     nome = os.path.basename(path)
     titulo, df = ler_arquivo(path)
@@ -247,6 +308,7 @@ def carregar_arquivo(path: str, d_ini: date, d_fim: date, forcar_vazio: bool = F
                     cur,
                     f"INSERT INTO abastecimentos_cais ({', '.join(cols)}, arquivo, data_importacao) VALUES %s",
                     linhas)
+            atualizar_precos(cur)
         conn.commit()
         print(f">>> Gravado: {len(linhas)} linha(s) (substituiu {apagadas}).")
     except Exception as e:
@@ -276,6 +338,16 @@ if __name__ == "__main__":
                 por_periodo[p] = f
         for (a, b), f in sorted(por_periodo.items()):
             carregar_arquivo(f, a, b)
+    elif args == ["--precos"]:
+        # só refaz a cais_precos (ex.: o 477 trouxe uma nota que estava pendente)
+        conn = conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(DDL)
+                atualizar_precos(cur)
+            conn.commit()
+        finally:
+            conn.close()
     elif len(args) == 3:
         carregar_arquivo(args[0],
                          datetime.strptime(args[1], "%Y-%m-%d").date(),
